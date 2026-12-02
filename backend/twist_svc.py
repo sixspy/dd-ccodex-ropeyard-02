@@ -173,8 +173,17 @@ def close_run(conn: sqlite3.Connection, run_id: int, actor: str) -> dict:
     if len(readings) < 2:
         raise RuleError("至少两笔捻度读数方可结批")
     key = locks_svc.run_lock_key(run_id)
+    # 与正式破断检定共用同一把机次锁：结批戳与检定号互斥、分窗
     locks_svc.acquire(conn, key, actor, "机次结批")
     try:
+        # 锁内复核，防并发下重复结批/与检定双落
+        run = get_run(conn, run_id)
+        if not run:
+            raise RuleError("机次不存在")
+        if int(run["closed"]):
+            return run
+        if len(list_readings(conn, run_id)) < 2:
+            raise RuleError("至少两笔捻度读数方可结批")
         conn.execute(
             "UPDATE twist_runs SET closed=1, status=?, closed_at=?, operator=? WHERE id=?",
             ("已结批", _now(), actor, run_id),
@@ -184,6 +193,9 @@ def close_run(conn: sqlite3.Connection, run_id: int, actor: str) -> dict:
             ("空闲", run["machine_id"]),
         )
         audit_svc.write(conn, actor, "close_run", run["run_code"], f"readings={len(readings)}")
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         locks_svc.release(conn, key, actor)
     return get_run(conn, run_id)  # type: ignore[return-value]
